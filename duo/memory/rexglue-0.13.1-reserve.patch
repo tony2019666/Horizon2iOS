@@ -1,0 +1,176 @@
+diff --git a/src/kernel/duo_reserve.h b/src/kernel/duo_reserve.h
+new file mode 100644
+--- /dev/null
++++ b/src/kernel/duo_reserve.h
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#pragma once
++#include <cstdint>
++
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST && !TARGET_OS_SIMULATOR
++#define REX_DUO_RESERVE 1
++#include <os/proc.h>
++#include <atomic>
++#include <chrono>
++#else
++#define REX_DUO_RESERVE 0
++#endif
++
++namespace rex::kernel::duo {
++constexpr unsigned kBaseMiB = 480;
++constexpr unsigned kExtendedMiB = 640;
++constexpr unsigned kPagesPerMiB = 256;
++
++constexpr unsigned BudgetMiB(unsigned current, bool is_default, std::uint64_t available_bytes) {
++  return is_default && current == kBaseMiB && available_bytes >= (1536ull << 20)
++             ? kExtendedMiB
++             : current;
++}
++
++// Extra committed pages are a reserve. They must not inflate a game's cache target.
++constexpr unsigned ReportedFreePages(unsigned normal, unsigned budget, unsigned used) {
++  const auto limit = budget == kExtendedMiB * kPagesPerMiB ? normal : budget;
++  return used < limit ? limit - used : 0;
++}
++
++#if REX_DUO_RESERVE
++// The runtime owns a single active title. Reset before its first swap.
++// Only log from a presentation thread, outside the memory allocator's locks.
++inline std::atomic<unsigned> peak_pages{0};
++inline std::atomic<std::int64_t> next_report{0};
++
++inline void BeginMonitoring() {
++  peak_pages.store(0, std::memory_order_relaxed);
++  next_report.store(0, std::memory_order_relaxed);
++}
++
++inline bool Sample(unsigned used, unsigned& peak) {
++  using namespace std::chrono;
++  unsigned previous = peak_pages.load(std::memory_order_relaxed);
++  while (previous < used &&
++         !peak_pages.compare_exchange_weak(previous, used, std::memory_order_relaxed)) {}
++  peak = previous < used ? used : previous;
++  const auto now = duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
++  auto due = next_report.load(std::memory_order_relaxed);
++  const auto step = 16 * kPagesPerMiB;
++  const bool crossed = used >= 464 * kPagesPerMiB && used / step > previous / step;
++  if (!crossed && due > now) return false;
++  return next_report.compare_exchange_strong(due, now + 10, std::memory_order_relaxed);
++}
++#endif
++}  // namespace rex::kernel::duo
+diff --git a/src/kernel/title_state.cpp b/src/kernel/title_state.cpp
+--- a/src/kernel/title_state.cpp
++++ b/src/kernel/title_state.cpp
+@@ -56,4 +56,5 @@
+ #include "kernel/thread_registry.h"
+ #include "kernel/settings_access.h"
++#include "kernel/duo_reserve.h"
+ #include "kernel/categories.h"
+ #include <rex/kernel/types/content.h>
+@@ -665,4 +666,19 @@
+     return fail("shim heap initialization failed");
+   }
++#if REX_DUO_RESERVE
++  if (!tool_mode_) {
++    // Decide once per load after the guest image is mapped, before guest threads run.
++    const auto initial = memory_->GetBudgetPages() / duo::kPagesPerMiB;
++    const bool use_default = rex::kernel::GetRuntimeSettings().title_memory_mb.GetLayer() ==
++                             rex::SettingLayer::kDefault;
++    const auto available = os_proc_available_memory();
++    const auto target = duo::BudgetMiB(initial, use_default, available);
++    if (target != initial) memory_->SetBudget(target);
++    duo::BeginMonitoring();
++    REXSYS_INFO("Duo reserve initial={} MiB effective={} MiB physical={} MiB iOS available={} MiB",
++                initial, memory_->GetBudgetPages() / duo::kPagesPerMiB,
++                memory_->GetPhysicalHeap()->GetHeapSize() >> 20, available >> 20);
++  }
++#endif
+   return Ok();
+ }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+@@ -29,4 +29,5 @@
+ #include "kernel/argument_check.h"
+ #include "kernel/guest_stack.h"
++#include "kernel/duo_reserve.h"
+ #include "kernel/title_state.h"
+ #include "kernel/kernel_pool.h"
+@@ -552,5 +553,9 @@
+   const u32 budget = memory->GetBudgetPages() ? memory->GetBudgetPages() : title_pages;
+   const u32 used = memory->GetBudgetPages() ? memory->GetTitlePages() : used_pages;
++#if REX_DUO_RESERVE
++  stats_ptr->title.available_pages = duo::ReportedFreePages(title_pages, budget, used);
++#else
+   stats_ptr->title.available_pages = budget > used ? budget - used : 0;
++#endif
+   stats_ptr->title.total_virtual_memory_bytes = 0x2FFE0000;
+   stats_ptr->title.reserved_virtual_memory_bytes = reserved_pages_bytes;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+@@ -33,4 +33,5 @@
+ #include <rex/kernel/types/status.h>
+ #include "kernel/xboxkrnl/video_export.h"
++#include "kernel/duo_reserve.h"
+ #include "kernel/title_state.h"
+ #include "kernel/kernel.h"
+@@ -401,4 +402,19 @@
+   gpu_fetch.base_address = frontbuffer_physical_address >> 12;
+
++#if REX_DUO_RESERVE
++  auto* space = kernel::GetCurrentState().GetAddressSpace();
++  const auto used = space->GetTitlePages();
++  unsigned peak = 0;
++  if (duo::Sample(used, peak)) {
++    const auto cap = space->GetBudgetPages() / duo::kPagesPerMiB;
++    const double reserve = cap == duo::kExtendedMiB && used > duo::kBaseMiB * duo::kPagesPerMiB
++                               ? used / 256.0 - duo::kBaseMiB
++                               : 0.0;
++    REXKRNL_INFO("Duo title memory used={:.2f} peak={:.2f} cap={} MiB reserveUsed={:.2f} "
++                 "iOS available={} MiB",
++                 used / 256.0, peak / 256.0, cap, reserve, os_proc_available_memory() >> 20);
++  }
++#endif
++
+   auto texture_format = static_cast<rex::xenos::TextureFormat>(texture_format_ptr.GetValue());
+   auto color_space = *color_space_ptr;
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -44,4 +44,5 @@
+ #include <rex/utility.h>
+ #include "kernel/settings_access.h"
++#include "kernel/duo_reserve.h"
+
+ #if REX_PLATFORM_MAC
+@@ -1242,5 +1243,12 @@
+     title_pages = static_cast<u32>(uncommitted) * (page_size_ >> 12);
+     if (title_pages && !memory_->ReserveBudgetPages(title_pages)) {
++#if REX_DUO_RESERVE
++      DeferLog(rex::log::Level::kWarn,
++               "BaseHeap::AllocFixed over the title memory budget usedPages={} newPages={} "
++               "capPages={} heap={:08X}",
++               memory_->GetTitlePages(), title_pages, memory_->GetBudgetPages(), heap_base_);
++#else
+       DeferLog(rex::log::Level::kWarn, "BaseHeap::AllocFixed over the title memory budget");
++#endif
+       return false;
+     }
+@@ -1403,5 +1411,12 @@
+                               : 0;
+   if (title_pages && !memory_->ReserveBudgetPages(title_pages)) {
++#if REX_DUO_RESERVE
++    DeferLog(rex::log::Level::kWarn,
++             "BaseHeap::Alloc over the title memory budget usedPages={} newPages={} "
++             "capPages={} heap={:08X}",
++             memory_->GetTitlePages(), title_pages, memory_->GetBudgetPages(), heap_base_);
++#else
+     DeferLog(rex::log::Level::kWarn, "BaseHeap::Alloc over the title memory budget");
++#endif
+     return false;
+   }

@@ -1,0 +1,76 @@
+diff --git a/src/xenia/gpu/fh2_frame_target.h b/src/xenia/gpu/fh2_frame_target.h
+new file mode 100644
+index 0000000..da84774
+--- /dev/null
++++ b/src/xenia/gpu/fh2_frame_target.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// Optional FH2 timing control, 2026-12-13. Include in graphics_system.cc only.
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace fh2fps {
++
++// No other state travels with a request. Only the vblank worker owns the clock.
++static_assert(std::atomic<unsigned>::is_always_lock_free);
++static std::atomic<unsigned> requested_hz{0};
++
++struct Worker {
++  unsigned active_hz;
++
++  unsigned poll(uint64_t now, uint64_t& last, unsigned stock_hz) {
++    const unsigned request = requested_hz.load(std::memory_order_relaxed);
++    const unsigned next = request ? request : stock_hz;
++    if (next != active_hz) {
++      // Start a fresh period once. Repeated selections leave the deadline alone.
++      last = now;
++      active_hz = next;
++    }
++    return active_hz;
++  }
++};
++
++}  // namespace fh2fps
++
++extern "C" __attribute__((visibility("default")))
++void Fh2SetFrameTarget(unsigned fps) {
++  // FH2 normally presents once every two guest vblanks.
++  const unsigned hz = fps == 30 || fps == 40 || fps == 60 ? 2 * fps : 0;
++  fh2fps::requested_hz.store(hz, std::memory_order_relaxed);
++}
+diff --git a/src/xenia/gpu/graphics_system.cc b/src/xenia/gpu/graphics_system.cc
+index 2a5a45e..c19b16d 100644
+--- a/src/xenia/gpu/graphics_system.cc
++++ b/src/xenia/gpu/graphics_system.cc
+@@ -22,4 +22,5 @@
+ #include "xenia/config.h"
+ #include "xenia/gpu/command_processor.h"
++#include "xenia/gpu/fh2_frame_target.h"
+ #include "xenia/gpu/gpu_flags.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -202,4 +203,5 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
+           [this]() {
+             uint64_t last_frame_time = Clock::QueryGuestTickCount();
++            fh2fps::Worker fh2_target{GetGuestVblankRateHz()};
+
+             while (frame_limiter_worker_running_) {
+@@ -213,5 +215,5 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
+               // Read guest_display_refresh_cap cvar each frame to allow
+               // runtime changes
+-              // true: Fire vblanks at fixed rate (50Hz PAL, 60Hz NTSC)
++              // true: Use FH2 timing when requested, otherwise the stock rate.
+               // false: Fire vblanks limited by framerate_limit or 1ms
+               // Note: framerate_limit is handled separately at IssueSwap for
+@@ -220,7 +222,8 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
+
+               if (refresh_cap_enabled) {
+-                const uint32_t vblank_hz = GetGuestVblankRateHz();
++                const uint64_t current_time = Clock::QueryGuestTickCount();
++                const uint32_t vblank_hz = fh2_target.poll(
++                    current_time, last_frame_time, GetGuestVblankRateHz());
+                 const uint64_t tick_freq = Clock::guest_tick_frequency();
+                 const uint64_t target_duration_ticks = tick_freq / vblank_hz;
+-                const uint64_t current_time = Clock::QueryGuestTickCount();
+                 const uint64_t time_delta = current_time - last_frame_time;
