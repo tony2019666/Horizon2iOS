@@ -1,6 +1,6 @@
 # Horizon2iOS · Community Edition
 
-**Play the Xbox 360 edition of Forza Horizon 2 on iPhone with touch controls or a gamepad.** This experimental fork adds a more forgiving accelerator, phone rumble, MetalFX upscaling and optional 40 and 60 fps targets.
+**Play the Xbox 360 edition of Forza Horizon 2 on iPhone with touch controls or a gamepad.** This experimental fork adds HDR, phone rumble, MetalFX upscaling and optional 40 and 60 fps targets.
 
 [First drive](#first-drive) · [Controls](#controls) · [Graphics](#graphics-and-performance) · [Troubleshooting](#troubleshooting) · [Build from source](DUO.md)
 
@@ -77,7 +77,7 @@ For a useful bug report, include your device, iOS version, commit, game location
 
 ## Credits and licenses
 
-This is an unofficial fork of [ibuhs/Horizon2iOS](https://github.com/ibuhs/Horizon2iOS). Thanks to [Gabrick75/FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled) for the original analysis, overrides and guards, [FH2iOS](https://github.com/ibuhs/FH2iOS) for touch controls, [ReXGlue](https://github.com/rexglue/rexglue-sdk) for recompilation and runtime support, and [XeniOS](https://github.com/xenios-jp/XeniOS) for the Metal renderer.
+This is a fork of [ibuhs/Horizon2iOS](https://github.com/ibuhs/Horizon2iOS). Thanks to [Gabrick75/FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled) for the original analysis, overrides and guards, [FH2iOS](https://github.com/ibuhs/FH2iOS) for touch controls, [ReXGlue](https://github.com/rexglue/rexglue-sdk) for recompilation and runtime support, and [XeniOS](https://github.com/xenios-jp/XeniOS) for the Metal renderer.
 
 The overrides, contact guards, touch overlay and new files marked GPL-3.0-only use [GPLv3](third-party/FH2-Recompiled-LICENSE). See the [ReXGlue](third-party/ReXGlue-LICENSE) and [XeniOS](third-party/XeniOS-LICENSE) notices, plus the BSD licenses for the [memory](duo/memory/LICENSE) and [frame target](duo/fps/LICENSE) patches. Existing components retain their respective terms.
 
